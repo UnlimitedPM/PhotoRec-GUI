@@ -31,34 +31,44 @@ fn get_disks() -> Vec<DiskInfo> {
 
 #[tauri::command]
 async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: String) -> Result<String, String> {
-    
+    // 1. On récupère le chemin vers le binaire sidecar via le resolver de Tauri
+    // Note: Le nom ici est celui du fichier sans l'architecture ni l'extension .exe
+    // Dans src/lib.rs, remplace la résolution du chemin par celle-ci :
     let sidecar_path = app_handle
         .path()
-        .resolve("binaries/photorec.exe", tauri::path::BaseDirectory::Resource)
-        .map_err(|e: tauri::Error| e.to_string())?;
+        .resolve("binaries/photorec-x86_64-pc-windows-msvc.exe", tauri::path::BaseDirectory::Resource)
+        .or_else(|_| {
+            // Si la résolution standard échoue, on tente de construire le chemin manuellement
+            app_handle.path().app_local_data_dir().map(|p| p.join("binaries/photorec-x86_64-pc-windows-msvc.exe"))
+        })
+        .map_err(|e| e.to_string())?;
+
+    if !sidecar_path.exists() {
+        return Err(format!("Fichier binaire manquant à l'emplacement : {:?}", sidecar_path));
+    }
 
     let shell = app_handle.shell();
     
-    // On utilise bien la variable 'drive' ici dans les arguments
+    // 2. Préparation de l'argument de destination et du disque
+    // On force les guillemets pour éviter les erreurs avec les espaces
+    let powershell_cmd = format!(
+        "Start-Process -FilePath '{}' -ArgumentList '/d','\"{}\"','\"{}\"','/cmd','search' -Verb RunAs -Wait", 
+        sidecar_path.to_string_lossy(), 
+        target_dir,
+        drive
+    );
+
     let output = shell
         .command("powershell")
-        .args([
-            "-Command",
-            &format!(
-                "Start-Process -FilePath '{}' -ArgumentList '/d','{}','{}','/cmd','search' -Verb RunAs -Wait", 
-                sidecar_path.display(), 
-                target_dir,
-                drive // Ajout de l'argument drive pour PhotoRec
-            )
-        ])
+        .args(["-Command", &powershell_cmd])
         .output()
         .await
-        .map_err(|e: tauri_plugin_shell::Error| e.to_string())?;
+        .map_err(|e| e.to_string())?;
 
     if output.status.success() {
-        Ok("Processus terminé".into())
+        Ok("L'opération est terminée ou la fenêtre PhotoRec a été fermée.".into())
     } else {
-        Err("L'exécution a échoué ou l'utilisateur a refusé les droits admin.".into())
+        Err("L'opération a été annulée ou une erreur est survenue.".into())
     }
 }
 
