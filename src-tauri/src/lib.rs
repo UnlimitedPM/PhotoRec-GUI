@@ -1,24 +1,36 @@
+use tauri::Manager; // Indispensable pour utiliser .path() sur app_handle
 use tauri_plugin_shell::ShellExt;
 
 #[tauri::command]
 async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: String) -> Result<String, String> {
-    // On récupère le plugin shell
-    let shell = app_handle.shell();
     
-    // On prépare le sidecar
-    // Note : On map les erreurs vers String pour que Tauri puisse les envoyer au Frontend
+    // 1. Résoudre le chemin du sidecar
+    // Le nom doit correspondre exactement à celui déclaré dans tauri.conf.json (sans le suffixe d'architecture ici)
+    let sidecar_path = app_handle
+        .path()
+        .resolve("binaries/photorec.exe", tauri::path::BaseDirectory::Resource)
+        .map_err(|e: tauri::Error| e.to_string())?;
+
+    // 2. Lancer via PowerShell pour forcer l'élévation (UAC)
+    let shell = app_handle.shell();
     let output = shell
-        .sidecar("photorec")
-        .map_err(|e| e.to_string())? 
-        .args([&drive, "/d", &target_dir, "/cmd", "search"])
+        .command("powershell")
+        .args([
+            "-Command",
+            &format!(
+                "Start-Process -FilePath '{}' -ArgumentList '/d','{}','/cmd','search' -Verb RunAs -Wait", 
+                sidecar_path.display(), 
+                target_dir
+            )
+        ])
         .output()
         .await
-        .map_err(|e: tauri_plugin_shell::Error| e.to_string())?; // Changement du type ici
+        .map_err(|e: tauri_plugin_shell::Error| e.to_string())?;
 
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        Ok("Le processus PhotoRec s'est terminé.".into())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
+        Err("L'exécution a échoué ou l'utilisateur a refusé les droits admin.".into())
     }
 }
 
