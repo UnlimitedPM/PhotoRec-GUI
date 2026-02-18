@@ -1,5 +1,6 @@
 use serde::Serialize;
-use tauri::Manager; 
+use tauri::{Emitter, Manager};
+use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
 use sysinfo::Disks;
 
@@ -16,7 +17,6 @@ pub struct DiskInfo {
 fn get_disks() -> Vec<DiskInfo> {
     let disks = Disks::new_with_refreshed_list();
     let mut disk_list = Vec::new();
-
     for disk in &disks {
         disk_list.push(DiskInfo {
             name: disk.name().to_string_lossy().into_owned(),
@@ -31,45 +31,47 @@ fn get_disks() -> Vec<DiskInfo> {
 
 #[tauri::command]
 async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: String) -> Result<String, String> {
-    // 1. On récupère le chemin vers le binaire sidecar via le resolver de Tauri
-    // Note: Le nom ici est celui du fichier sans l'architecture ni l'extension .exe
-    // Dans src/lib.rs, remplace la résolution du chemin par celle-ci :
+    use tauri_plugin_shell::process::CommandEvent;
+    use tauri::Emitter;
+
     let sidecar_path = app_handle
         .path()
         .resolve("binaries/photorec-x86_64-pc-windows-msvc.exe", tauri::path::BaseDirectory::Resource)
-        .or_else(|_| {
-            // Si la résolution standard échoue, on tente de construire le chemin manuellement
-            app_handle.path().app_local_data_dir().map(|p| p.join("binaries/photorec-x86_64-pc-windows-msvc.exe"))
-        })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .to_string_lossy()
+        .replace(r"\\?\", "");
 
-    if !sidecar_path.exists() {
-        return Err(format!("Fichier binaire manquant à l'emplacement : {:?}", sidecar_path));
-    }
-
-    let shell = app_handle.shell();
+    let drive_letter = drive.chars().next().unwrap_or('C').to_string().to_uppercase();
     
-    // 2. Préparation de l'argument de destination et du disque
-    // On force les guillemets pour éviter les erreurs avec les espaces
-    let powershell_cmd = format!(
-        "Start-Process -FilePath '{}' -ArgumentList '/d','\"{}\"','\"{}\"','/cmd','search' -Verb RunAs -Wait", 
-        sidecar_path.to_string_lossy(), 
-        target_dir,
-        drive
-    );
+    // LE VRAI FIX EST ICI : 
+    // En Rust, 4 antislashs deviennent 2 antislashs pour le binaire.
+    // On envoie donc exactement "\\.\H:" à PhotoRec, qui est le format physique obligatoire.
+    let drive_arg = format!("\\\\.\\{}:", drive_letter); 
+    
+    let target_arg = target_dir.replace("/", "\\");
 
-    let output = shell
-        .command("powershell")
-        .args(["-Command", &powershell_cmd])
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    // L'argument /cmd de PhotoRec attend le disque suivi des commandes à simuler.
+    // "search" lui dit d'appuyer sur le bouton "Search" de son interface interne.
+    let (mut rx, _child) = app_handle.shell()
+        .command(sidecar_path)
+        .args(["/d", &target_arg, "/cmd", &drive_arg, "search"])
+        .spawn()
+        .map_err(|e| format!("Erreur de lancement : {}", e))?;
 
-    if output.status.success() {
-        Ok("L'opération est terminée ou la fenêtre PhotoRec a été fermée.".into())
-    } else {
-        Err("L'opération a été annulée ou une erreur est survenue.".into())
-    }
+    let app_handle_clone = app_handle.clone();
+    
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if let CommandEvent::Stdout(line) = event {
+                let text = String::from_utf8_lossy(&line).into_owned();
+                let _ = app_handle_clone.emit("photorec-data", text);
+            }
+        }
+        // Quand le processus se ferme, on prévient Vue.js
+        let _ = app_handle_clone.emit("photorec-done", ());
+    });
+
+    Ok("Analyse démarrée en tâche de fond !".into())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
