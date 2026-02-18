@@ -1,6 +1,6 @@
-// Prevents additional console window on Windows in release, DO NOT REMOVE!!
+// Empêche l'ouverture d'une console Windows en mode release
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    photorec_lib::run()
+    photorec_lib::run();
 }
