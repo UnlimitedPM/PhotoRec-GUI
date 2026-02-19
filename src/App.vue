@@ -16,14 +16,13 @@ interface DiskInfo {
 // Configuration
 const disks = ref<DiskInfo[]>([]);
 const selectedDrive = ref("");
-const targetDir = ref("C:\\Users\\Public\\Downloads"); // Dossier de destination par défaut
+const targetDir = ref("C:\\Users\\Paul\\Desktop\\test"); // Dossier de destination par défaut
 
 // Interface Graphique (GUI)
 const isScanning = ref(false);
 const scanProgress = ref(0);
 const filesRecovered = ref(0);
 const currentStatus = ref("Prêt à scanner");
-const rawLogs = ref<string[]>([]); // Optionnel : pour garder une trace si besoin
 
 // --- FONCTIONS ---
 
@@ -48,11 +47,9 @@ async function startRecovery() {
   isScanning.value = true;
   scanProgress.value = 0;
   filesRecovered.value = 0;
-  rawLogs.value = [];
   currentStatus.value = "Initialisation du scan en arrière-plan...";
 
   try {
-    // Appel à notre nouvelle fonction Rust "silencieuse"
     await invoke("run_photorec", { 
       drive: selectedDrive.value, 
       targetDir: targetDir.value 
@@ -60,6 +57,17 @@ async function startRecovery() {
   } catch (error) {
     currentStatus.value = "Erreur de lancement : " + error;
     isScanning.value = false;
+  }
+}
+
+// 3. Arrêter la récupération en cours
+async function stopRecovery() {
+  try {
+    currentStatus.value = "Arrêt en cours... Déverrouillage des fichiers...";
+    await invoke("stop_photorec");
+    // L'événement 'photorec-done' sera déclenché par Rust une fois le déverrouillage terminé
+  } catch (error) {
+    console.error("Erreur lors de l'arrêt :", error);
   }
 }
 
@@ -72,34 +80,39 @@ onMounted(async () => {
   await listen<string>('photorec-data', (event) => {
     const output = event.payload;
     
-    // Pour le debug en console (invisible pour l'utilisateur)
-    console.log("PhotoRec:", output); 
+    // Découpage par ligne pour traiter les mises à jour
+    const lines = output.split(/[\r\n]+/);
 
-    // A. Recherche de l'avancement (Secteurs lus)
-    // PhotoRec affiche souvent des infos comme "Pass 1 - Reading sector 12345/67890"
-    const sectorMatch = output.match(/sector\s+(\d+)\/(\d+)/i);
-    if (sectorMatch) {
-      const current = parseInt(sectorMatch[1], 10);
-      const total = parseInt(sectorMatch[2], 10);
-      if (total > 0) {
-        scanProgress.value = Math.round((current / total) * 100);
-        currentStatus.value = `Analyse en cours... ${scanProgress.value}%`;
+    for (const line of lines) {
+      if (!line.trim()) continue;
+
+      // A. Recherche de l'avancement (Secteurs lus)
+      const sectorMatch = line.match(/(?:sector|secteur)\s+(\d+)\/(\d+)/i);
+      if (sectorMatch) {
+        const current = parseInt(sectorMatch[1], 10);
+        const total = parseInt(sectorMatch[2], 10);
+        if (total > 0) {
+          scanProgress.value = Math.round((current / total) * 100);
+          currentStatus.value = `Analyse en cours... ${scanProgress.value}%`;
+        }
       }
-    }
 
-    // B. Recherche des fichiers récupérés
-    // PhotoRec affiche "X files saved" ou "X files found"
-    const filesMatch = output.match(/(\d+)\s+files?\s+(saved|found)/i);
-    if (filesMatch) {
-      filesRecovered.value = parseInt(filesMatch[1], 10);
+      // B. Recherche du nombre de fichiers trouvés
+      const filesMatch = line.match(/(\d+)\s+(?:fichiers?|files?)/i);
+      if (filesMatch) {
+        const newCount = parseInt(filesMatch[1], 10);
+        if (newCount > filesRecovered.value) {
+          filesRecovered.value = newCount;
+        }
+      }
     }
   });
 
-  // ÉCOUTEUR 2 : Fin du scan
+  // ÉCOUTEUR 2 : Fin du scan (Naturelle ou forcée par le bouton Stop)
   await listen('photorec-done', () => {
     isScanning.value = false;
     scanProgress.value = 100;
-    currentStatus.value = `Terminé ! ${filesRecovered.value} fichier(s) sauvegardé(s) dans ${targetDir.value}.`;
+    currentStatus.value = `Terminé ! ${filesRecovered.value} fichier(s) récupéré(s) dans ${targetDir.value}.`;
   });
 });
 </script>
@@ -133,7 +146,8 @@ onMounted(async () => {
           :disabled="isScanning" 
         />
       </div>
-
+    </section>
+    <div class="action-buttons">
       <button 
         class="btn-start" 
         @click="startRecovery" 
@@ -141,7 +155,15 @@ onMounted(async () => {
       >
         {{ isScanning ? "Analyse en cours..." : "Démarrer la récupération" }}
       </button>
-    </section>
+
+      <button 
+        v-if="isScanning"
+        class="btn-stop" 
+        @click="stopRecovery" 
+      >
+        🛑 Arrêter
+      </button>
+    </div>
 
     <transition name="fade">
       <section class="dashboard" v-if="isScanning || scanProgress > 0 || currentStatus !== 'Prêt à scanner'">
@@ -247,8 +269,14 @@ select:focus, input:focus {
   background: #e4e4e4;
 }
 
+.action-buttons {
+  display: flex;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
 .btn-start {
-  width: 100%;
+  flex: 1;
   background-color: #007bff;
   color: white;
   border: none;
@@ -270,6 +298,25 @@ select:focus, input:focus {
   background-color: #a0c4ff;
   cursor: not-allowed;
   box-shadow: none;
+}
+
+.btn-stop {
+  flex: 0.3;
+  background-color: #dc3545;
+  color: white;
+  border: none;
+  padding: 1rem;
+  font-size: 1.1rem;
+  font-weight: bold;
+  border-radius: 8px;
+  cursor: pointer;
+  box-shadow: 0 4px 6px rgba(220, 53, 69, 0.2);
+  transition: background-color 0.2s, transform 0.1s;
+}
+
+.btn-stop:hover {
+  background-color: #c82333;
+  transform: translateY(-1px);
 }
 
 /* --- DASHBOARD GRAPHIQUE --- */

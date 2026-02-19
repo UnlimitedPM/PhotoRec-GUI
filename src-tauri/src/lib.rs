@@ -30,6 +30,17 @@ fn get_disks() -> Vec<DiskInfo> {
 }
 
 #[tauri::command]
+fn stop_photorec() -> Result<String, String> {
+    // On utilise la commande Windows taskkill pour forcer l'arrêt de PhotoRec
+    let _ = std::process::Command::new("taskkill")
+        .args(["/IM", "photorec-x86_64-pc-windows-msvc.exe", "/F"])
+        .output()
+        .map_err(|e| e.to_string())?;
+        
+    Ok("Signal d'arrêt envoyé".into())
+}
+
+#[tauri::command]
 async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: String) -> Result<String, String> {
     use tauri_plugin_shell::process::CommandEvent;
     use tauri::Emitter;
@@ -41,44 +52,59 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
         .to_string_lossy()
         .replace(r"\\?\", "");
 
-    let drive_letter = drive.chars().next().unwrap_or('C').to_string().to_uppercase();
+    // On prépare le chemin pour PhotoRec (AVEC le slash final)
+    let mut clean_target = target_dir.replace("/", "\\");
+    if !clean_target.ends_with('\\') {
+        clean_target.push('\\');
+    }
     
-    // LE VRAI FIX EST ICI : 
-    // En Rust, 4 antislashs deviennent 2 antislashs pour le binaire.
-    // On envoie donc exactement "\\.\H:" à PhotoRec, qui est le format physique obligatoire.
-    let drive_arg = format!("\\\\.\\{}:", drive_letter); 
-    
-    let target_arg = target_dir.replace("/", "\\");
+    let _ = std::fs::create_dir_all(&clean_target);
 
-    // L'argument /cmd de PhotoRec attend le disque suivi des commandes à simuler.
-    // "search" lui dit d'appuyer sur le bouton "Search" de son interface interne.
+    let drive_letter = drive.chars().next().unwrap_or('C').to_string().to_uppercase();
+    let drive_arg = format!("\\\\.\\{}:", drive_letter); 
+
     let (mut rx, _child) = app_handle.shell()
         .command(sidecar_path)
-        .args(["/d", &target_arg, "/cmd", &drive_arg, "search"])
+        .current_dir(&clean_target)
+        .args(["/d", &clean_target, "/cmd", &drive_arg, "search"])
         .spawn()
         .map_err(|e| format!("Erreur de lancement : {}", e))?;
 
     let app_handle_clone = app_handle.clone();
+    let final_target = clean_target.clone(); 
     
     tauri::async_runtime::spawn(async move {
+        // 1. On écoute le scan
         while let Some(event) = rx.recv().await {
             if let CommandEvent::Stdout(line) = event {
                 let text = String::from_utf8_lossy(&line).into_owned();
                 let _ = app_handle_clone.emit("photorec-data", text);
             }
         }
-        // Quand le processus se ferme, on prévient Vue.js
+        
+        // 2. LE FIX ULTIME POUR LES DROITS : 
+        // On enlève le slash final pour ne pas faire bugger la commande Windows
+        let icacls_target = final_target.trim_end_matches('\\');
+
+        // On donne le contrôle total (F) à "Tout le monde" (*S-1-1-0) 
+        // sur le dossier et tout ce qu'il contient (/T). /C force à continuer même s'il y a une petite erreur.
+        let _ = std::process::Command::new("icacls")
+            .args([icacls_target, "/grant", "*S-1-1-0:(OI)(CI)F", "/T", "/C"])
+            .output();
+
+        // 3. Fin
         let _ = app_handle_clone.emit("photorec-done", ());
     });
 
-    Ok("Analyse démarrée en tâche de fond !".into())
+    Ok("Analyse démarrée !".into())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .invoke_handler(tauri::generate_handler![get_disks, run_photorec])
+        // AJOUTE stop_photorec ICI 👇
+        .invoke_handler(tauri::generate_handler![get_disks, run_photorec, stop_photorec]) 
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
