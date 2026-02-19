@@ -80,28 +80,27 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
     let final_target = clean_target.clone(); 
     
     tauri::async_runtime::spawn(async move {
-        let ansi_re = Regex::new(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])").unwrap();
+        // Regex hyper simples car le texte de l'écran virtuel est parfait
         let sector_re = Regex::new(r"(?i)sector\s+(\d+)\s*/\s*(\d+)").unwrap();
-        let files_re = Regex::new(r"(?i)(?:^|\s|,)(\d+)\s+(?:files?|fichiers?)\b").unwrap();
+        let files_re = Regex::new(r"(?i)(\d+)\s+(?:files?|fichiers?)\b").unwrap();
 
-        let mut buffer = String::new();
+        // LA MAGIE : On crée un écran virtuel classique (25 lignes, 80 colonnes)
+        let mut terminal = vt100::Parser::new(25, 80, 0);
+
         let mut current_files = 0;
         let mut current_progress = 0;
 
         while let Some(event) = rx.recv().await {
             if let CommandEvent::Stdout(bytes) = event {
-                // On remplace les sauts de ligne ET les "retours arrière" (\x08) par des espaces
-                let text = String::from_utf8_lossy(&bytes)
-                    .replace('\r', " ")
-                    .replace('\n', " ")
-                    .replace('\x08', " ");
-                buffer.push_str(&text);
+                // 1. L'écran virtuel interprète les données (couleurs, mouvements de curseur, etc.)
+                terminal.process(&bytes);
 
-                // 1. ON LIT D'ABORD LE BUFFER COMPLET (Le mur anti-fusion est toujours là)
-                let clean_text = ansi_re.replace_all(&buffer, " ");
+                // 2. On "prend en photo" le contenu de l'écran tel qu'un humain le verrait !
+                let screen_text = terminal.screen().contents();
                 let mut updated = false;
 
-                for caps in sector_re.captures_iter(&clean_text) {
+                // 3. On cherche nos infos sur cet écran parfaitement formaté
+                for caps in sector_re.captures_iter(&screen_text) {
                     if let (Ok(c), Ok(t)) = (caps[1].parse::<f64>(), caps[2].parse::<f64>()) {
                         if t > 0.0 {
                             let new_progress = ((c / t) * 100.0) as u8;
@@ -113,7 +112,7 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
                     }
                 }
 
-                for caps in files_re.captures_iter(&clean_text) {
+                for caps in files_re.captures_iter(&screen_text) {
                     if let Ok(f) = caps[1].parse::<u32>() {
                         if f > current_files {
                             current_files = f;
@@ -125,14 +124,6 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
                 if updated {
                     let payload = ProgressPayload { percentage: current_progress, files: current_files };
                     let _ = app_handle_clone.emit("photorec-progress", payload);
-                }
-
-                // 2. ON NETTOIE SEULEMENT APRÈS AVOIR LU (Et on garde une immense marge de 5000 chars)
-                if buffer.len() > 10000 {
-                    let split_pos = buffer.len() - 5000;
-                    if let Some((idx, _)) = buffer.char_indices().find(|&(i, _)| i >= split_pos) {
-                        buffer = buffer.split_off(idx);
-                    }
                 }
             }
         }
