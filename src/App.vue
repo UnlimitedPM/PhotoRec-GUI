@@ -13,20 +13,16 @@ interface DiskInfo {
 }
 
 // --- ÉTAT DE L'APPLICATION (STATE) ---
-// Configuration
 const disks = ref<DiskInfo[]>([]);
 const selectedDrive = ref("");
-const targetDir = ref("C:\\Users\\Paul\\Desktop\\test"); // Dossier de destination par défaut
+const targetDir = ref("C:\\Users\\Paul\\Desktop\\test");
 
-// Interface Graphique (GUI)
 const isScanning = ref(false);
 const scanProgress = ref(0);
 const filesRecovered = ref(0);
 const currentStatus = ref("Prêt à scanner");
 
 // --- FONCTIONS ---
-
-// 1. Récupérer la liste des disques via Rust
 async function refreshDisks() {
   try {
     disks.value = await invoke("get_disks");
@@ -39,11 +35,9 @@ async function refreshDisks() {
   }
 }
 
-// 2. Lancer la récupération
 async function startRecovery() {
   if (!selectedDrive.value || !targetDir.value) return;
 
-  // Réinitialisation de l'interface
   isScanning.value = true;
   scanProgress.value = 0;
   filesRecovered.value = 0;
@@ -60,59 +54,31 @@ async function startRecovery() {
   }
 }
 
-// 3. Arrêter la récupération en cours
 async function stopRecovery() {
   try {
     currentStatus.value = "Arrêt en cours... Déverrouillage des fichiers...";
     await invoke("stop_photorec");
-    // L'événement 'photorec-done' sera déclenché par Rust une fois le déverrouillage terminé
   } catch (error) {
     console.error("Erreur lors de l'arrêt :", error);
   }
 }
 
-// --- CYCLE DE VIE (LANCEMENT DE L'APP) ---
+// --- CYCLE DE VIE ---
 onMounted(async () => {
-  // On charge les disques au démarrage
   await refreshDisks();
 
-  // ÉCOUTEUR 1 : Données en temps réel de PhotoRec
-  await listen<string>('photorec-data', (event) => {
-    const output = event.payload;
-    
-    // Découpage par ligne pour traiter les mises à jour
-    const lines = output.split(/[\r\n]+/);
-
-    for (const line of lines) {
-      if (!line.trim()) continue;
-
-      // A. Recherche de l'avancement (Secteurs lus)
-      const sectorMatch = line.match(/(?:sector|secteur)\s+(\d+)\/(\d+)/i);
-      if (sectorMatch) {
-        const current = parseInt(sectorMatch[1], 10);
-        const total = parseInt(sectorMatch[2], 10);
-        if (total > 0) {
-          scanProgress.value = Math.round((current / total) * 100);
-          currentStatus.value = `Analyse en cours... ${scanProgress.value}%`;
-        }
-      }
-
-      // B. Recherche du nombre de fichiers trouvés
-      const filesMatch = line.match(/(\d+)\s+(?:fichiers?|files?)/i);
-      if (filesMatch) {
-        const newCount = parseInt(filesMatch[1], 10);
-        if (newCount > filesRecovered.value) {
-          filesRecovered.value = newCount;
-        }
-      }
-    }
+  // 1. Écoute de la barre de progression (Nouvelle version propre via Rust)
+  await listen<{ percentage: number; files: number }>('photorec-progress', (event) => {
+    scanProgress.value = event.payload.percentage;
+    filesRecovered.value = event.payload.files;
+    currentStatus.value = `Analyse en cours... ${scanProgress.value}%`;
   });
 
-  // ÉCOUTEUR 2 : Fin du scan (Naturelle ou forcée par le bouton Stop)
+  // 2. Écoute de la fin du scan
   await listen('photorec-done', () => {
     isScanning.value = false;
     scanProgress.value = 100;
-    currentStatus.value = `Terminé ! ${filesRecovered.value} fichier(s) récupéré(s) dans ${targetDir.value}.`;
+    currentStatus.value = `Terminé ! ${filesRecovered.value} fichier(s) récupéré(s).`;
   });
 });
 </script>

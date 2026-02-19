@@ -1,8 +1,13 @@
 use serde::Serialize;
-use tauri::{Emitter, Manager};
+use regex::Regex;
 use tauri_plugin_shell::process::CommandEvent;
+use tauri::Emitter;
+use std::process::Command;
+use tauri::Manager;
 use tauri_plugin_shell::ShellExt;
 use sysinfo::Disks;
+
+// --- STRUCTURES ---
 
 #[derive(Serialize)]
 pub struct DiskInfo {
@@ -12,6 +17,14 @@ pub struct DiskInfo {
     available_space: u64,
     is_removable: bool,
 }
+
+#[derive(Clone, Serialize)]
+struct ProgressPayload {
+    percentage: u8,
+    files: u32,
+}
+
+// --- COMMANDES TAURI ---
 
 #[tauri::command]
 fn get_disks() -> Vec<DiskInfo> {
@@ -31,20 +44,15 @@ fn get_disks() -> Vec<DiskInfo> {
 
 #[tauri::command]
 fn stop_photorec() -> Result<String, String> {
-    // On utilise la commande Windows taskkill pour forcer l'arrêt de PhotoRec
-    let _ = std::process::Command::new("taskkill")
+    let _ = Command::new("taskkill")
         .args(["/IM", "photorec-x86_64-pc-windows-msvc.exe", "/F"])
         .output()
         .map_err(|e| e.to_string())?;
-        
     Ok("Signal d'arrêt envoyé".into())
 }
 
 #[tauri::command]
 async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: String) -> Result<String, String> {
-    use tauri_plugin_shell::process::CommandEvent;
-    use tauri::Emitter;
-
     let sidecar_path = app_handle
         .path()
         .resolve("binaries/photorec-x86_64-pc-windows-msvc.exe", tauri::path::BaseDirectory::Resource)
@@ -52,59 +60,101 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
         .to_string_lossy()
         .replace(r"\\?\", "");
 
-    // On prépare le chemin pour PhotoRec (AVEC le slash final)
     let mut clean_target = target_dir.replace("/", "\\");
-    if !clean_target.ends_with('\\') {
-        clean_target.push('\\');
-    }
-    
+    if !clean_target.ends_with('\\') { clean_target.push('\\'); }
     let _ = std::fs::create_dir_all(&clean_target);
 
     let drive_letter = drive.chars().next().unwrap_or('C').to_string().to_uppercase();
     let drive_arg = format!("\\\\.\\{}:", drive_letter); 
 
+    let cmd_sequence = "fileopt,everything,disable,jpg,enable,png,enable,mov,enable,pdf,enable,doc,enable,zip,enable,txt,enable,mp3,enable,search";
+
     let (mut rx, _child) = app_handle.shell()
         .command(sidecar_path)
         .current_dir(&clean_target)
-        .args(["/d", &clean_target, "/cmd", &drive_arg, "search"])
+        .args(["/d", &clean_target, "/cmd", &drive_arg, cmd_sequence])
         .spawn()
-        .map_err(|e| format!("Erreur de lancement : {}", e))?;
+        .map_err(|e| format!("Erreur : {}", e))?;
 
     let app_handle_clone = app_handle.clone();
     let final_target = clean_target.clone(); 
     
     tauri::async_runtime::spawn(async move {
-        // 1. On écoute le scan
+        let ansi_re = Regex::new(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])").unwrap();
+        let sector_re = Regex::new(r"(?i)sector\s+(\d+)\s*/\s*(\d+)").unwrap();
+        let files_re = Regex::new(r"(?i)(?:^|\s|,)(\d+)\s+(?:files?|fichiers?)\b").unwrap();
+
+        let mut buffer = String::new();
+        let mut current_files = 0;
+        let mut current_progress = 0;
+
         while let Some(event) = rx.recv().await {
-            if let CommandEvent::Stdout(line) = event {
-                let text = String::from_utf8_lossy(&line).into_owned();
-                let _ = app_handle_clone.emit("photorec-data", text);
+            if let CommandEvent::Stdout(bytes) = event {
+                // On remplace les sauts de ligne ET les "retours arrière" (\x08) par des espaces
+                let text = String::from_utf8_lossy(&bytes)
+                    .replace('\r', " ")
+                    .replace('\n', " ")
+                    .replace('\x08', " ");
+                buffer.push_str(&text);
+
+                // 1. ON LIT D'ABORD LE BUFFER COMPLET (Le mur anti-fusion est toujours là)
+                let clean_text = ansi_re.replace_all(&buffer, " ");
+                let mut updated = false;
+
+                for caps in sector_re.captures_iter(&clean_text) {
+                    if let (Ok(c), Ok(t)) = (caps[1].parse::<f64>(), caps[2].parse::<f64>()) {
+                        if t > 0.0 {
+                            let new_progress = ((c / t) * 100.0) as u8;
+                            if new_progress != current_progress {
+                                current_progress = new_progress;
+                                updated = true;
+                            }
+                        }
+                    }
+                }
+
+                for caps in files_re.captures_iter(&clean_text) {
+                    if let Ok(f) = caps[1].parse::<u32>() {
+                        if f > current_files {
+                            current_files = f;
+                            updated = true;
+                        }
+                    }
+                }
+
+                if updated {
+                    let payload = ProgressPayload { percentage: current_progress, files: current_files };
+                    let _ = app_handle_clone.emit("photorec-progress", payload);
+                }
+
+                // 2. ON NETTOIE SEULEMENT APRÈS AVOIR LU (Et on garde une immense marge de 5000 chars)
+                if buffer.len() > 10000 {
+                    let split_pos = buffer.len() - 5000;
+                    if let Some((idx, _)) = buffer.char_indices().find(|&(i, _)| i >= split_pos) {
+                        buffer = buffer.split_off(idx);
+                    }
+                }
             }
         }
         
-        // 2. LE FIX ULTIME POUR LES DROITS : 
-        // On enlève le slash final pour ne pas faire bugger la commande Windows
-        let icacls_target = final_target.trim_end_matches('\\');
-
-        // On donne le contrôle total (F) à "Tout le monde" (*S-1-1-0) 
-        // sur le dossier et tout ce qu'il contient (/T). /C force à continuer même s'il y a une petite erreur.
-        let _ = std::process::Command::new("icacls")
-            .args([icacls_target, "/grant", "*S-1-1-0:(OI)(CI)F", "/T", "/C"])
-            .output();
-
-        // 3. Fin
+        // --- FIN DU SCAN ---
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let fix_path = final_target.trim_end_matches('\\');
+        let _ = Command::new("takeown").args(["/F", fix_path, "/R", "/D", "Y"]).output();
+        let _ = Command::new("icacls").args([fix_path, "/grant", "*S-1-1-0:(OI)(CI)F", "/T", "/C", "/Q"]).output();
+        
         let _ = app_handle_clone.emit("photorec-done", ());
     });
 
     Ok("Analyse démarrée !".into())
 }
 
+// --- POINT D'ENTRÉE ---
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        // AJOUTE stop_photorec ICI 👇
-        .invoke_handler(tauri::generate_handler![get_disks, run_photorec, stop_photorec]) 
+        .invoke_handler(tauri::generate_handler![get_disks, run_photorec, stop_photorec])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
