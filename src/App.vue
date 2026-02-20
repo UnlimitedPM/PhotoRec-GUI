@@ -67,11 +67,13 @@ async function stopRecovery() {
 onMounted(async () => {
   await refreshDisks();
 
-  // 1. Écoute de la barre de progression (Nouvelle version propre via Rust)
-  await listen<{ percentage: number; files: number }>('photorec-progress', (event) => {
+  // 1. Écoute de la barre de progression (Avec intégration du temps restant)
+  await listen<{ percentage: number; files: number; eta: string }>('photorec-progress', (event) => {
     scanProgress.value = event.payload.percentage;
     filesRecovered.value = event.payload.files;
-    currentStatus.value = `Analyse en cours... ${scanProgress.value}%`;
+    
+    // On met à jour le statut en incluant l'ETA reçu depuis Rust !
+    currentStatus.value = `Analyse en cours... ${scanProgress.value}% | Temps restant : ${event.payload.eta}`;
   });
 
   // 2. Écoute de la fin du scan

@@ -22,6 +22,7 @@ pub struct DiskInfo {
 struct ProgressPayload {
     percentage: u8,
     files: u32,
+    eta: String, // <-- NOUVEAU : Le temps restant
 }
 
 // --- COMMANDES TAURI ---
@@ -80,26 +81,24 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
     let final_target = clean_target.clone(); 
     
     tauri::async_runtime::spawn(async move {
-        // Regex hyper simples car le texte de l'écran virtuel est parfait
         let sector_re = Regex::new(r"(?i)sector\s+(\d+)\s*/\s*(\d+)").unwrap();
         let files_re = Regex::new(r"(?i)(\d+)\s+(?:files?|fichiers?)\b").unwrap();
+        
+        // NOUVEAU : Regex robuste pour capturer l'ETA (Gère l'anglais et le français)
+        let eta_re = Regex::new(r"(?i)(?:Estimated time|Temps estim)[^\d]*(\d+h\d+m\d+s?)").unwrap();
 
-        // LA MAGIE : On crée un écran virtuel classique (25 lignes, 80 colonnes)
         let mut terminal = vt100::Parser::new(25, 80, 0);
 
         let mut current_files = 0;
         let mut current_progress = 0;
+        let mut current_eta = String::from("Calcul en cours..."); // Valeur par défaut
 
         while let Some(event) = rx.recv().await {
             if let CommandEvent::Stdout(bytes) = event {
-                // 1. L'écran virtuel interprète les données (couleurs, mouvements de curseur, etc.)
                 terminal.process(&bytes);
-
-                // 2. On "prend en photo" le contenu de l'écran tel qu'un humain le verrait !
                 let screen_text = terminal.screen().contents();
                 let mut updated = false;
 
-                // 3. On cherche nos infos sur cet écran parfaitement formaté
                 for caps in sector_re.captures_iter(&screen_text) {
                     if let (Ok(c), Ok(t)) = (caps[1].parse::<f64>(), caps[2].parse::<f64>()) {
                         if t > 0.0 {
@@ -121,8 +120,22 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
                     }
                 }
 
+                // NOUVEAU : Lecture du temps restant
+                for caps in eta_re.captures_iter(&screen_text) {
+                    let new_eta = caps[1].to_string();
+                    if new_eta != current_eta {
+                        current_eta = new_eta;
+                        updated = true;
+                    }
+                }
+
                 if updated {
-                    let payload = ProgressPayload { percentage: current_progress, files: current_files };
+                    // On envoie la variable "eta" dans le paquet de données pour Vue.js
+                    let payload = ProgressPayload { 
+                        percentage: current_progress, 
+                        files: current_files,
+                        eta: current_eta.clone() 
+                    };
                     let _ = app_handle_clone.emit("photorec-progress", payload);
                 }
             }
@@ -140,7 +153,6 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
     Ok("Analyse démarrée !".into())
 }
 
-// --- POINT D'ENTRÉE ---
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
