@@ -2,7 +2,9 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permissions pour PhotoRec Modern",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "shell:default",
@@ -14,6 +16,7 @@
           "sidecar": "binaries/photorec"
         }
       ]
-    }
+    },
+    "dialog:default"
   ]
 }
