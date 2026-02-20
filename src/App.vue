@@ -1,9 +1,100 @@
+<template>
+  <main class="container">
+    <header>
+      <h1>Data Rescue GUI</h1>
+      <p class="subtitle">Interface graphique propulsée par PhotoRec</p>
+    </header>
+
+    <section class="config-panel" v-if="!isScanning">
+      <div class="form-group">
+        <label>Disque à analyser :</label>
+        <select v-model="selectedDrive">
+          <option v-for="disk in disks" :key="disk.mount_point" :value="disk.mount_point">
+            {{ disk.name }} ({{ disk.mount_point }}) - {{ (disk.total_space / 1e9).toFixed(2) }} Go
+          </option>
+        </select>
+      </div>
+
+      <div class="form-group">
+        <label>Dossier de sauvegarde :</label>
+        <input type="text" v-model="targetDir" placeholder="Ex: C:\Users\Public\Downloads\testrecup" />
+      </div>
+
+      <div class="form-group mode-selector">
+        <label>Mode d'analyse :</label>
+        <div class="radio-group">
+          <label class="radio-btn">
+            <input type="radio" v-model="scanMode" value="default" /> 
+            🚀 Classique (Windows, Images, Vidéos, Docs)
+          </label>
+          <label class="radio-btn">
+            <input type="radio" v-model="scanMode" value="custom" /> 
+            ⚙️ Personnalisé (Avancé)
+          </label>
+        </div>
+      </div>
+
+      <div class="advanced-settings" v-if="scanMode === 'custom'">
+        <h3>Paramètres d'Analyse</h3>
+        
+        <div class="form-group">
+          <label>Système de Fichiers cible :</label>
+          <select v-model="isExtFs">
+            <option :value="false">Windows / Mac (NTFS, FAT32, exFAT, HFS+)</option>
+            <option :value="true">Linux (Ext2, Ext3, Ext4)</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label>Fichiers à récupérer :</label>
+          <div class="checkbox-grid">
+            <label><input type="checkbox" value="jpg" v-model="selectedExtensions"> Images JPG</label>
+            <label><input type="checkbox" value="png" v-model="selectedExtensions"> Images PNG</label>
+            <label><input type="checkbox" value="mov" v-model="selectedExtensions"> Vidéos (MP4/MOV)</label>
+            <label><input type="checkbox" value="pdf" v-model="selectedExtensions"> Documents PDF</label>
+            <label><input type="checkbox" value="doc" v-model="selectedExtensions"> Word/Excel anciens</label>
+            <label><input type="checkbox" value="zip" v-model="selectedExtensions"> ZIP & Office modernes</label>
+            <label><input type="checkbox" value="txt" v-model="selectedExtensions"> Fichiers Textes</label>
+            <label><input type="checkbox" value="mp3" v-model="selectedExtensions"> Musique MP3</label>
+          </div>
+        </div>
+      </div>
+
+      <button class="btn-primary" @click="startRecovery" :disabled="!selectedDrive || !targetDir">
+        Démarrer la Récupération
+      </button>
+    </section>
+
+    <section class="progress-panel" v-else>
+      <h2>{{ scanProgress === 100 ? 'Récupération terminée !' : 'Analyse en cours...' }}</h2>
+      <div class="progress-bar-bg">
+        <div class="progress-bar-fill" :style="{ width: scanProgress + '%' }"></div>
+      </div>
+      
+      <div class="stats">
+        <p class="status-text">{{ currentStatus }}</p>
+        <p class="files-count">📁 {{ filesRecovered }} Fichiers récupérés</p>
+      </div>
+
+      <div class="action-buttons">
+        <button class="btn-danger" @click="stopRecovery" v-if="scanProgress < 100">
+          Arrêter l'analyse
+        </button>
+        
+        <template v-else>
+          <button class="btn-success" @click="openFolder">📂 Ouvrir le dossier</button>
+          <button class="btn-secondary" @click="resetApp">🔙 Nouvelle analyse</button>
+        </template>
+      </div>
+    </section>
+  </main>
+</template>
+
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { ref, onMounted, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-// --- INTERFACES ---
 interface DiskInfo {
   name: string;
   mount_point: string;
@@ -12,17 +103,27 @@ interface DiskInfo {
   is_removable: boolean;
 }
 
-// --- ÉTAT DE L'APPLICATION (STATE) ---
 const disks = ref<DiskInfo[]>([]);
 const selectedDrive = ref("");
-const targetDir = ref("C:\\Users\\Paul\\Desktop\\test");
+
+// --- NOUVEAU : Mémoire du navigateur ---
+// Récupère le dernier dossier utilisé, sinon met une valeur par défaut
+const targetDir = ref(localStorage.getItem("photorec_targetDir") || "C:\\Users\\Public\\Downloads\\testrecup");
+
+// Sauvegarde automatiquement le chemin dans le navigateur à chaque fois que tu le modifies !
+watch(targetDir, (newVal) => {
+  localStorage.setItem("photorec_targetDir", newVal);
+});
+
+const scanMode = ref("default"); // 'default' ou 'custom'
+const isExtFs = ref(false); 
+const selectedExtensions = ref(['jpg', 'png', 'mov', 'pdf', 'doc', 'zip', 'txt', 'mp3']);
 
 const isScanning = ref(false);
 const scanProgress = ref(0);
 const filesRecovered = ref(0);
 const currentStatus = ref("Prêt à scanner");
 
-// --- FONCTIONS ---
 async function refreshDisks() {
   try {
     disks.value = await invoke("get_disks");
@@ -30,353 +131,108 @@ async function refreshDisks() {
       selectedDrive.value = disks.value[0].mount_point;
     }
   } catch (error) {
-    console.error("Erreur lors de la récupération des disques:", error);
-    currentStatus.value = "Erreur de lecture des disques.";
+    console.error("Erreur disques:", error);
   }
 }
 
 async function startRecovery() {
   if (!selectedDrive.value || !targetDir.value) return;
 
+  // L'ASTUCE DES MODES : On définit ce qu'on envoie à Rust
+  let finalExts = selectedExtensions.value;
+  let finalIsExt = isExtFs.value;
+
+  if (scanMode.value === "default") {
+    // En mode par défaut, on force les extensions classiques et Windows (sans modifier les cases à cocher visuelles de l'utilisateur)
+    finalExts = ['jpg', 'png', 'mov', 'pdf', 'doc', 'zip', 'txt', 'mp3'];
+    finalIsExt = false;
+  } else if (finalExts.length === 0) {
+    alert("Veuillez sélectionner au moins un type de fichier !");
+    return;
+  }
+
   isScanning.value = true;
   scanProgress.value = 0;
   filesRecovered.value = 0;
-  currentStatus.value = "Initialisation du scan en arrière-plan...";
+  currentStatus.value = "Initialisation du scan...";
 
   try {
     await invoke("run_photorec", { 
       drive: selectedDrive.value, 
-      targetDir: targetDir.value 
+      targetDir: targetDir.value,
+      isExt: finalIsExt,
+      extensions: finalExts
     });
   } catch (error) {
-    currentStatus.value = "Erreur de lancement : " + error;
+    currentStatus.value = "Erreur : " + error;
     isScanning.value = false;
   }
 }
 
 async function stopRecovery() {
+  currentStatus.value = "Arrêt... Déverrouillage des fichiers...";
+  await invoke("stop_photorec");
+}
+
+// NOUVEAU : Ouvre l'explorateur Windows
+async function openFolder() {
   try {
-    currentStatus.value = "Arrêt en cours... Déverrouillage des fichiers...";
-    await invoke("stop_photorec");
+    await invoke("open_folder", { path: targetDir.value });
   } catch (error) {
-    console.error("Erreur lors de l'arrêt :", error);
+    console.error("Impossible d'ouvrir le dossier", error);
   }
 }
 
-// --- CYCLE DE VIE ---
+// NOUVEAU : Réinitialise l'UI pour un nouveau scan
+function resetApp() {
+  isScanning.value = false;
+  scanProgress.value = 0;
+  filesRecovered.value = 0;
+  currentStatus.value = "Prêt à scanner";
+}
+
 onMounted(async () => {
   await refreshDisks();
 
-  // 1. Écoute de la barre de progression (Avec intégration du temps restant)
   await listen<{ percentage: number; files: number; eta: string }>('photorec-progress', (event) => {
     scanProgress.value = event.payload.percentage;
     filesRecovered.value = event.payload.files;
-    
-    // On met à jour le statut en incluant l'ETA reçu depuis Rust !
-    currentStatus.value = `Analyse en cours... ${scanProgress.value}% | Temps restant : ${event.payload.eta}`;
+    currentStatus.value = `Temps restant : ${event.payload.eta}`;
   });
 
-  // 2. Écoute de la fin du scan
   await listen('photorec-done', () => {
-    isScanning.value = false;
     scanProgress.value = 100;
-    currentStatus.value = `Terminé ! ${filesRecovered.value} fichier(s) récupéré(s).`;
+    currentStatus.value = "Opération terminée avec succès.";
   });
 });
 </script>
 
-<template>
-  <main class="container">
-    <header>
-      <h1>Data Rescue GUI</h1>
-      <p class="subtitle">Interface graphique propulsée par PhotoRec</p>
-    </header>
-
-    <section class="config-section" :class="{ 'disabled-section': isScanning }">
-      <div class="card">
-        <label>1. Choisir le périphérique à analyser :</label>
-        <div class="input-group">
-          <select v-model="selectedDrive" :disabled="isScanning">
-            <option v-for="disk in disks" :key="disk.mount_point" :value="disk.mount_point">
-              {{ disk.name || 'Disque' }} ({{ disk.mount_point }}) - {{ (disk.total_space / 1e9).toFixed(2) }} Go
-            </option>
-          </select>
-          <button class="btn-icon" @click="refreshDisks" :disabled="isScanning" title="Rafraîchir les disques">🔄</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <label>2. Dossier de destination des fichiers sauvés :</label>
-        <input 
-          type="text" 
-          v-model="targetDir" 
-          placeholder="Ex: C:\Users\Paul\Desktop\Recup" 
-          :disabled="isScanning" 
-        />
-      </div>
-    </section>
-    <div class="action-buttons">
-      <button 
-        class="btn-start" 
-        @click="startRecovery" 
-        :disabled="isScanning || !selectedDrive || !targetDir"
-      >
-        {{ isScanning ? "Analyse en cours..." : "Démarrer la récupération" }}
-      </button>
-
-      <button 
-        v-if="isScanning"
-        class="btn-stop" 
-        @click="stopRecovery" 
-      >
-        🛑 Arrêter
-      </button>
-    </div>
-
-    <transition name="fade">
-      <section class="dashboard" v-if="isScanning || scanProgress > 0 || currentStatus !== 'Prêt à scanner'">
-        <h3>{{ currentStatus }}</h3>
-        
-        <div class="progress-bar-container">
-          <div class="progress-bar" :style="{ width: scanProgress + '%' }"></div>
-        </div>
-        
-        <div class="stats-grid">
-          <div class="stat-card">
-            <span class="stat-number">{{ scanProgress }}%</span>
-            <span class="stat-label">Avancement</span>
-          </div>
-          <div class="stat-card">
-            <span class="stat-number highlight">{{ filesRecovered }}</span>
-            <span class="stat-label">Fichiers trouvés</span>
-          </div>
-        </div>
-      </section>
-    </transition>
-  </main>
-</template>
-
 <style scoped>
-/* --- STYLES GLOBAUX --- */
-.container {
-  max-width: 800px;
-  margin: 0 auto;
-  padding: 2rem;
-  font-family: 'Segoe UI', system-ui, sans-serif;
-  color: #333;
-}
+.container { max-width: 600px; margin: 0 auto; padding: 2rem; font-family: sans-serif; }
+.form-group { margin-bottom: 1.5rem; }
+.form-group label { display: block; font-weight: bold; margin-bottom: 0.5rem; }
+select, input[type="text"] { width: 100%; padding: 0.8rem; border-radius: 4px; border: 1px solid #ccc; font-size: 1rem; }
 
-header {
-  text-align: center;
-  margin-bottom: 2rem;
-}
+/* Styles du sélecteur de mode */
+.mode-selector .radio-group { display: flex; flex-direction: column; gap: 0.5rem; background: #f0f4f8; padding: 1rem; border-radius: 6px; border: 1px solid #d9e2ec; }
+.radio-btn { display: flex; align-items: center; gap: 0.5rem; font-weight: normal; cursor: pointer; }
 
-h1 {
-  margin: 0;
-  color: #2c3e50;
-}
+.advanced-settings { background: #fff; padding: 1.5rem; border-radius: 8px; margin-bottom: 1.5rem; border: 2px dashed #ccc; }
+.advanced-settings h3 { margin-top: 0; font-size: 1.1rem; color: #333; margin-bottom: 1rem;}
+.checkbox-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.8rem; }
 
-.subtitle {
-  color: #666;
-  margin-top: 0.5rem;
-}
+.progress-bar-bg { width: 100%; height: 25px; background: #eee; border-radius: 12px; overflow: hidden; margin: 1.5rem 0; box-shadow: inset 0 1px 3px rgba(0,0,0,0.1); }
+.progress-bar-fill { height: 100%; background: linear-gradient(90deg, #4CAF50, #45a049); transition: width 0.3s ease; }
 
-/* --- CONFIGURATION --- */
-.card {
-  background: white;
-  padding: 1.5rem;
-  border-radius: 8px;
-  box-shadow: 0 2px 8px rgba(0,0,0,0.05);
-  margin-bottom: 1rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  border: 1px solid #eaeaea;
-}
+.btn-primary, .btn-danger, .btn-success, .btn-secondary { color: white; padding: 1rem; border: none; border-radius: 6px; cursor: pointer; font-size: 1rem; font-weight: bold; width: 100%; }
+.btn-primary { background: #007bff; }
+.btn-primary:disabled { background: #ccc; cursor: not-allowed; }
+.btn-danger { background: #dc3545; }
+.btn-success { background: #28a745; }
+.btn-secondary { background: #6c757d; }
 
-label {
-  font-weight: 600;
-  color: #444;
-}
-
-.input-group {
-  display: flex;
-  gap: 0.5rem;
-}
-
-select, input {
-  flex: 1;
-  padding: 0.75rem;
-  border: 1px solid #ccc;
-  border-radius: 6px;
-  font-size: 1rem;
-  outline: none;
-  transition: border-color 0.2s;
-}
-
-select:focus, input:focus {
-  border-color: #007bff;
-}
-
-.disabled-section {
-  opacity: 0.6;
-  pointer-events: none;
-}
-
-/* --- BOUTONS --- */
-.btn-icon {
-  background: #f0f0f0;
-  border: 1px solid #ccc;
-  border-radius: 6px;
-  padding: 0 1rem;
-  cursor: pointer;
-  transition: background 0.2s;
-}
-
-.btn-icon:hover {
-  background: #e4e4e4;
-}
-
-.action-buttons {
-  display: flex;
-  gap: 1rem;
-  margin-top: 1rem;
-}
-
-.btn-start {
-  flex: 1;
-  background-color: #007bff;
-  color: white;
-  border: none;
-  padding: 1rem;
-  font-size: 1.1rem;
-  font-weight: bold;
-  border-radius: 8px;
-  cursor: pointer;
-  box-shadow: 0 4px 6px rgba(0, 123, 255, 0.2);
-  transition: background-color 0.2s, transform 0.1s;
-}
-
-.btn-start:hover:not(:disabled) {
-  background-color: #0056b3;
-  transform: translateY(-1px);
-}
-
-.btn-start:disabled {
-  background-color: #a0c4ff;
-  cursor: not-allowed;
-  box-shadow: none;
-}
-
-.btn-stop {
-  flex: 0.3;
-  background-color: #dc3545;
-  color: white;
-  border: none;
-  padding: 1rem;
-  font-size: 1.1rem;
-  font-weight: bold;
-  border-radius: 8px;
-  cursor: pointer;
-  box-shadow: 0 4px 6px rgba(220, 53, 69, 0.2);
-  transition: background-color 0.2s, transform 0.1s;
-}
-
-.btn-stop:hover {
-  background-color: #c82333;
-  transform: translateY(-1px);
-}
-
-/* --- DASHBOARD GRAPHIQUE --- */
-.dashboard {
-  margin-top: 2rem;
-  padding: 2rem;
-  background-color: #f8f9fa;
-  border-radius: 12px;
-  border: 1px solid #e9ecef;
-  text-align: center;
-}
-
-.dashboard h3 {
-  margin-top: 0;
-  color: #343a40;
-}
-
-.progress-bar-container {
-  width: 100%;
-  height: 24px;
-  background-color: #e9ecef;
-  border-radius: 12px;
-  overflow: hidden;
-  margin: 1.5rem 0;
-  box-shadow: inset 0 1px 3px rgba(0,0,0,0.1);
-}
-
-.progress-bar {
-  height: 100%;
-  background-color: #28a745;
-  background-image: linear-gradient(
-    45deg, 
-    rgba(255,255,255,0.15) 25%, 
-    transparent 25%, 
-    transparent 50%, 
-    rgba(255,255,255,0.15) 50%, 
-    rgba(255,255,255,0.15) 75%, 
-    transparent 75%, 
-    transparent
-  );
-  background-size: 1rem 1rem;
-  transition: width 0.4s ease;
-  animation: progress-stripes 1s linear infinite;
-}
-
-@keyframes progress-stripes {
-  from { background-position: 1rem 0; }
-  to { background-position: 0 0; }
-}
-
-.stats-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 1.5rem;
-}
-
-.stat-card {
-  background: white;
-  padding: 1.5rem;
-  border-radius: 8px;
-  box-shadow: 0 2px 6px rgba(0,0,0,0.05);
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-}
-
-.stat-number {
-  font-size: 2.5rem;
-  font-weight: 800;
-  color: #495057;
-}
-
-.stat-number.highlight {
-  color: #28a745;
-}
-
-.stat-label {
-  font-size: 0.9rem;
-  color: #6c757d;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  margin-top: 0.5rem;
-}
-
-/* Animations Vue */
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 0.5s ease;
-}
-
-.fade-enter-from,
-.fade-leave-to {
-  opacity: 0;
-}
+.action-buttons { display: flex; flex-direction: column; gap: 0.8rem; margin-top: 1.5rem; }
+.stats { text-align: center; margin: 1.5rem 0; background: #f8f9fa; padding: 1rem; border-radius: 8px; }
+.status-text { font-style: italic; color: #555; margin-bottom: 0.5rem; }
+.files-count { font-weight: bold; font-size: 1.4rem; color: #222; margin: 0; }
 </style>

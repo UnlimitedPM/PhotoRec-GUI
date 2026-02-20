@@ -53,7 +53,24 @@ fn stop_photorec() -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: String) -> Result<String, String> {
+fn open_folder(path: String) -> Result<(), String> {
+    let clean_path = path.replace("/", "\\");
+    // Lance l'explorateur Windows directement sur le dossier cible
+    Command::new("explorer")
+        .arg(&clean_path)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn run_photorec(
+    app_handle: tauri::AppHandle, 
+    drive: String, 
+    target_dir: String,
+    is_ext: bool,                 // <-- NOUVEAU : Format du disque
+    extensions: Vec<String>       // <-- NOUVEAU : Liste des extensions
+) -> Result<String, String> {
     let sidecar_path = app_handle
         .path()
         .resolve("binaries/photorec-x86_64-pc-windows-msvc.exe", tauri::path::BaseDirectory::Resource)
@@ -68,12 +85,33 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
     let drive_letter = drive.chars().next().unwrap_or('C').to_string().to_uppercase();
     let drive_arg = format!("\\\\.\\{}:", drive_letter); 
 
-    let cmd_sequence = "fileopt,everything,disable,jpg,enable,png,enable,mov,enable,pdf,enable,doc,enable,zip,enable,txt,enable,mp3,enable,search";
+    // --- CRÉATION DE LA COMMANDE DYNAMIQUE ---
+    let mut cmd_parts = Vec::new();
+
+    // 1. Choix du système de fichiers (Ext2/3/4 ou Autres)
+    if is_ext {
+        cmd_parts.push("options,mode_ext2".to_string());
+    } // Si ce n'est pas Ext, PhotoRec utilise par défaut NTFS/FAT/HFS+ qui couvre Windows et Mac.
+
+    // 2. Désactivation de la recherche "poubelle"
+    cmd_parts.push("fileopt,everything,disable".to_string());
+
+    // 3. Ajout dynamique des extensions sélectionnées dans l'interface
+    for ext in extensions {
+        cmd_parts.push(format!("{},enable", ext));
+    }
+
+    // 4. On lance l'instruction finale
+    cmd_parts.push("search".to_string());
+
+    // On assemble tous les mots avec des virgules
+    let cmd_sequence = cmd_parts.join(",");
+    // -----------------------------------------
 
     let (mut rx, _child) = app_handle.shell()
         .command(sidecar_path)
         .current_dir(&clean_target)
-        .args(["/d", &clean_target, "/cmd", &drive_arg, cmd_sequence])
+        .args(["/d", &clean_target, "/cmd", &drive_arg, &cmd_sequence]) // On passe la commande dynamique ici
         .spawn()
         .map_err(|e| format!("Erreur : {}", e))?;
 
@@ -83,15 +121,13 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
     tauri::async_runtime::spawn(async move {
         let sector_re = Regex::new(r"(?i)sector\s+(\d+)\s*/\s*(\d+)").unwrap();
         let files_re = Regex::new(r"(?i)(\d+)\s+(?:files?|fichiers?)\b").unwrap();
-        
-        // NOUVEAU : Regex robuste pour capturer l'ETA (Gère l'anglais et le français)
         let eta_re = Regex::new(r"(?i)(?:Estimated time|Temps estim)[^\d]*(\d+h\d+m\d+s?)").unwrap();
 
         let mut terminal = vt100::Parser::new(25, 80, 0);
 
         let mut current_files = 0;
         let mut current_progress = 0;
-        let mut current_eta = String::from("Calcul en cours..."); // Valeur par défaut
+        let mut current_eta = String::from("Calcul en cours...");
 
         while let Some(event) = rx.recv().await {
             if let CommandEvent::Stdout(bytes) = event {
@@ -120,7 +156,6 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
                     }
                 }
 
-                // NOUVEAU : Lecture du temps restant
                 for caps in eta_re.captures_iter(&screen_text) {
                     let new_eta = caps[1].to_string();
                     if new_eta != current_eta {
@@ -130,7 +165,6 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
                 }
 
                 if updated {
-                    // On envoie la variable "eta" dans le paquet de données pour Vue.js
                     let payload = ProgressPayload { 
                         percentage: current_progress, 
                         files: current_files,
@@ -141,7 +175,6 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
             }
         }
         
-        // --- FIN DU SCAN ---
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let fix_path = final_target.trim_end_matches('\\');
         let _ = Command::new("takeown").args(["/F", fix_path, "/R", "/D", "Y"]).output();
@@ -157,7 +190,7 @@ async fn run_photorec(app_handle: tauri::AppHandle, drive: String, target_dir: S
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .invoke_handler(tauri::generate_handler![get_disks, run_photorec, stop_photorec])
+        .invoke_handler(tauri::generate_handler![get_disks, run_photorec, stop_photorec, open_folder])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
