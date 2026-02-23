@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "photorec",
+  "productName": "photorec_GUI",
   "version": "0.1.0",
   "identifier": "com.paul.photorec",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "PhotoRec Modern",
+        "title": "photorec GUI",
         "width": 900,
         "height": 700
       }
@@ -31,7 +31,6 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": [],
     "resources": [
       "binaries/**/*"
     ]

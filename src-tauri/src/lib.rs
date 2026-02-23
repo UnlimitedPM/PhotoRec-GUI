@@ -6,6 +6,9 @@ use tauri::Emitter;
 use tauri::Manager;
 use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
+// --- AJOUTS POUR L'ELEVATION ---
+use std::env;
+use std::ptr::null_mut;
 
 // --- STRUCTURES ---
 
@@ -22,7 +25,34 @@ pub struct DiskInfo {
 struct ProgressPayload {
     percentage: u8,
     files: u32,
-    eta: String, // <-- NOUVEAU : Le temps restant
+    eta: String,
+}
+
+// --- LOGIQUE D'ELEVATION (WINDOWS UNIQUEMENT) ---
+
+#[cfg(windows)]
+fn check_admin() {
+    use winapi::um::shellapi::ShellExecuteW;
+    use winapi::um::winuser::SW_SHOW;
+
+    // Utilisation de la crate is_elevated
+    if !is_elevated::is_elevated() { 
+        let current_exe = env::current_exe().expect("Failed to get exe path");
+        let path_wide: Vec<u16> = current_exe.to_str().unwrap().encode_utf16().chain(std::iter::once(0)).collect();
+        let operation_wide: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+
+        unsafe {
+            ShellExecuteW(
+                null_mut(),
+                operation_wide.as_ptr(),
+                path_wide.as_ptr(),
+                null_mut(),
+                null_mut(),
+                SW_SHOW,
+            );
+        }
+        std::process::exit(0);
+    }
 }
 
 // --- COMMANDES TAURI ---
@@ -55,7 +85,6 @@ fn stop_photorec() -> Result<String, String> {
 #[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
     let clean_path = path.replace("/", "\\");
-    // Lance l'explorateur Windows directement sur le dossier cible
     Command::new("explorer")
         .arg(&clean_path)
         .spawn()
@@ -68,8 +97,8 @@ async fn run_photorec(
     app_handle: tauri::AppHandle,
     drive: String,
     target_dir: String,
-    is_ext: bool,            // <-- NOUVEAU : Format du disque
-    extensions: Vec<String>, // <-- NOUVEAU : Liste des extensions
+    is_ext: bool,
+    extensions: Vec<String>,
 ) -> Result<String, String> {
     let sidecar_path = app_handle
         .path()
@@ -95,34 +124,23 @@ async fn run_photorec(
         .to_uppercase();
     let drive_arg = format!("\\\\.\\{}:", drive_letter);
 
-    // --- CRÉATION DE LA COMMANDE DYNAMIQUE ---
     let mut cmd_parts = Vec::new();
-
-    // 1. Choix du système de fichiers (Ext2/3/4 ou Autres)
     if is_ext {
         cmd_parts.push("options,mode_ext2".to_string());
-    } // Si ce n'est pas Ext, PhotoRec utilise par défaut NTFS/FAT/HFS+ qui couvre Windows et Mac.
-
-    // 2. Désactivation de la recherche "poubelle"
+    }
     cmd_parts.push("fileopt,everything,disable".to_string());
-
-    // 3. Ajout dynamique des extensions sélectionnées dans l'interface
     for ext in extensions {
         cmd_parts.push(format!("{},enable", ext));
     }
-
-    // 4. On lance l'instruction finale
     cmd_parts.push("search".to_string());
 
-    // On assemble tous les mots avec des virgules
     let cmd_sequence = cmd_parts.join(",");
-    // -----------------------------------------
 
     let (mut rx, _child) = app_handle
         .shell()
         .command(sidecar_path)
         .current_dir(&clean_target)
-        .args(["/d", &clean_target, "/cmd", &drive_arg, &cmd_sequence]) // On passe la commande dynamique ici
+        .args(["/d", &clean_target, "/cmd", &drive_arg, &cmd_sequence])
         .spawn()
         .map_err(|e| format!("Erreur : {}", e))?;
 
@@ -132,11 +150,9 @@ async fn run_photorec(
     tauri::async_runtime::spawn(async move {
         let sector_re = Regex::new(r"(?i)sector\s+(\d+)\s*/\s*(\d+)").unwrap();
         let files_re = Regex::new(r"(?i)(\d+)\s+(?:files?|fichiers?)\b").unwrap();
-        let eta_re =
-            Regex::new(r"(?i)(?:Estimated time|Temps estim)[^\d]*(\d+h\d+m\d+s?)").unwrap();
+        let eta_re = Regex::new(r"(?i)(?:Estimated time|Temps estim)[^\d]*(\d+h\d+m\d+s?)").unwrap();
 
         let mut terminal = vt100::Parser::new(25, 80, 0);
-
         let mut current_files = 0;
         let mut current_progress = 0;
         let mut current_eta = String::from("Calcul en cours...");
@@ -189,24 +205,26 @@ async fn run_photorec(
 
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let fix_path = final_target.trim_end_matches('\\');
-        let _ = Command::new("takeown")
-            .args(["/F", fix_path, "/R", "/D", "Y"])
-            .output();
-        let _ = Command::new("icacls")
-            .args([fix_path, "/grant", "*S-1-1-0:(OI)(CI)F", "/T", "/C", "/Q"])
-            .output();
-
+        let _ = Command::new("takeown").args(["/F", fix_path, "/R", "/D", "Y"]).output();
+        let _ = Command::new("icacls").args([fix_path, "/grant", "*S-1-1-0:(OI)(CI)F", "/T", "/C", "/Q"]).output();
         let _ = app_handle_clone.emit("photorec-done", ());
     });
 
     Ok("Analyse démarrée !".into())
 }
 
+// --- ENTREE PRINCIPALE ---
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 1. Déclenche l'UAC sur Windows avant de lancer Tauri
+    #[cfg(windows)]
+    check_admin();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             get_disks,
             run_photorec,

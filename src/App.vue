@@ -7,7 +7,7 @@
           PhotoRec GUI
         </h1>
         <p class="text-gray-500 dark:text-gray-400 text-xs font-medium uppercase tracking-widest mt-1">
-          V1.0 - Récupération de données simplifiée pour tous !
+          V1.1 - Récupération de données simplifiée pour tous !
         </p>
       </div>
       
