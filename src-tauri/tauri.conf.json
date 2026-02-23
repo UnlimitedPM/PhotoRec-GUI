@@ -31,11 +31,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": [
-      "binaries/photorec"
-    ],
+    "externalBin": [],
     "resources": [
-      "binaries/*"
+      "binaries/**/*"
     ]
   }
 }
