@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Telecharger les binaires PhotoRec
+        shell: pwsh
+        run: ./scripts/fetch-photorec.ps1
+
+      - name: Installer les dependances
+        run: npm ci
+
+      - name: Build et publication (brouillon)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "PhotoRec GUI ${{ github.ref_name }}"
+          releaseBody: "Voir les notes de version. Installateurs Windows x64 (NSIS + MSI) et archive portable."
+          releaseDraft: true
+          prerelease: false
+
+      - name: Construire l'archive portable
+        shell: pwsh
+        run: ./scripts/build-portable.ps1
+
+      - name: Ajouter l'archive portable a la release
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" "src-tauri/target/release/bundle/portable/*.zip" --clobber
