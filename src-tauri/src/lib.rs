@@ -1,6 +1,7 @@
 use regex::Regex;
 use serde::Serialize;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use sysinfo::Disks;
 use tauri::Emitter;
 use tauri::Manager;
@@ -9,6 +10,9 @@ use tauri_plugin_shell::ShellExt;
 // --- AJOUTS POUR L'ELEVATION ---
 use std::env;
 use std::ptr::null_mut;
+
+// Indique si l'utilisateur a demandé l'arrêt de l'analyse en cours
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 // --- STRUCTURES ---
 
@@ -26,6 +30,11 @@ struct ProgressPayload {
     percentage: u8,
     files: u32,
     eta: String,
+}
+
+#[derive(Clone, Serialize)]
+struct FailurePayload {
+    message: String,
 }
 
 // --- LOGIQUE D'ELEVATION (WINDOWS UNIQUEMENT) ---
@@ -75,6 +84,7 @@ fn get_disks() -> Vec<DiskInfo> {
 
 #[tauri::command]
 fn stop_photorec() -> Result<String, String> {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
     let _ = Command::new("taskkill")
         .args(["/IM", "photorec-x86_64-pc-windows-msvc.exe", "/F"])
         .output()
@@ -136,6 +146,8 @@ async fn run_photorec(
 
     let cmd_sequence = cmd_parts.join(",");
 
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+
     let (mut rx, _child) = app_handle
         .shell()
         .command(sidecar_path)
@@ -157,57 +169,126 @@ async fn run_photorec(
         let mut current_progress = 0;
         let mut current_eta = String::from("Calcul en cours...");
 
-        while let Some(event) = rx.recv().await {
-            if let CommandEvent::Stdout(bytes) = event {
-                terminal.process(&bytes);
-                let screen_text = terminal.screen().contents();
-                let mut updated = false;
+        let mut exit_code: Option<i32> = None;
+        let mut runtime_error: Option<String> = None;
 
-                for caps in sector_re.captures_iter(&screen_text) {
-                    if let (Ok(c), Ok(t)) = (caps[1].parse::<f64>(), caps[2].parse::<f64>()) {
-                        if t > 0.0 {
-                            let new_progress = ((c / t) * 100.0) as u8;
-                            if new_progress != current_progress {
-                                current_progress = new_progress;
+        loop {
+            match rx.recv().await {
+                None => break,
+                Some(CommandEvent::Stdout(bytes)) | Some(CommandEvent::Stderr(bytes)) => {
+                    terminal.process(&bytes);
+                    let screen_text = terminal.screen().contents();
+                    let mut updated = false;
+
+                    for caps in sector_re.captures_iter(&screen_text) {
+                        if let (Ok(c), Ok(t)) = (caps[1].parse::<f64>(), caps[2].parse::<f64>()) {
+                            if t > 0.0 {
+                                let new_progress = ((c / t) * 100.0) as u8;
+                                if new_progress != current_progress {
+                                    current_progress = new_progress;
+                                    updated = true;
+                                }
+                            }
+                        }
+                    }
+
+                    for caps in files_re.captures_iter(&screen_text) {
+                        if let Ok(f) = caps[1].parse::<u32>() {
+                            if f > current_files {
+                                current_files = f;
                                 updated = true;
                             }
                         }
                     }
-                }
 
-                for caps in files_re.captures_iter(&screen_text) {
-                    if let Ok(f) = caps[1].parse::<u32>() {
-                        if f > current_files {
-                            current_files = f;
+                    for caps in eta_re.captures_iter(&screen_text) {
+                        let new_eta = caps[1].to_string();
+                        if new_eta != current_eta {
+                            current_eta = new_eta;
                             updated = true;
                         }
                     }
-                }
 
-                for caps in eta_re.captures_iter(&screen_text) {
-                    let new_eta = caps[1].to_string();
-                    if new_eta != current_eta {
-                        current_eta = new_eta;
-                        updated = true;
+                    if updated {
+                        let payload = ProgressPayload {
+                            percentage: current_progress,
+                            files: current_files,
+                            eta: current_eta.clone(),
+                        };
+                        let _ = app_handle_clone.emit("photorec-progress", payload);
                     }
                 }
-
-                if updated {
-                    let payload = ProgressPayload {
-                        percentage: current_progress,
-                        files: current_files,
-                        eta: current_eta.clone(),
-                    };
-                    let _ = app_handle_clone.emit("photorec-progress", payload);
+                Some(CommandEvent::Error(err)) => {
+                    runtime_error = Some(err);
                 }
+                Some(CommandEvent::Terminated(payload)) => {
+                    exit_code = payload.code;
+                    break;
+                }
+                Some(_) => {}
             }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let screen_text = terminal.screen().contents();
+
+        // PhotoRec affiche "Press Enter key to quit." lorsqu'il n'a pas pu
+        // démarrer (par exemple si le sous-dossier "63" de terminfo manque
+        // à côté de l'exécutable). On remonte l'erreur au lieu de faire
+        // croire que l'analyse s'est bien terminée.
+        let startup_failure =
+            screen_text.contains("Press Enter key to quit") || screen_text.contains("terminfo file");
+
+        if let Some(message) = runtime_error {
+            let _ = app_handle_clone.emit("photorec-failed", FailurePayload { message });
+            return;
+        }
+
+        if startup_failure {
+            let tail = screen_text
+                .lines()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .rev()
+                .take(3)
+                .collect::<Vec<&str>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<&str>>()
+                .join(" ");
+            let _ = app_handle_clone.emit(
+                "photorec-failed",
+                FailurePayload {
+                    message: format!(
+                        "PhotoRec n'a pas pu démarrer : {}. Vérifie que le dossier « binaries » contient bien le sous-dossier « 63 » (fichiers terminfo) à côté de l'exécutable.",
+                        tail
+                    ),
+                },
+            );
+            return;
         }
 
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let fix_path = final_target.trim_end_matches('\\');
         let _ = Command::new("takeown").args(["/F", fix_path, "/R", "/D", "Y"]).output();
         let _ = Command::new("icacls").args([fix_path, "/grant", "*S-1-1-0:(OI)(CI)F", "/T", "/C", "/Q"]).output();
-        let _ = app_handle_clone.emit("photorec-done", ());
+
+        let stopped = STOP_REQUESTED.swap(false, Ordering::SeqCst);
+        if stopped {
+            let _ = app_handle_clone.emit("photorec-stopped", ());
+        } else if matches!(exit_code, Some(code) if code != 0) {
+            let _ = app_handle_clone.emit(
+                "photorec-failed",
+                FailurePayload {
+                    message: format!(
+                        "PhotoRec s'est arrêté avec le code {}.",
+                        exit_code.unwrap_or(-1)
+                    ),
+                },
+            );
+        } else {
+            let _ = app_handle_clone.emit("photorec-done", ());
+        }
     });
 
     Ok("Analyse démarrée !".into())

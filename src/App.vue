@@ -23,7 +23,7 @@
     <div class="flex-1 overflow-y-auto p-8">
       <div class="max-w-4xl mx-auto">
         
-        <section v-if="!isScanning" class="space-y-10 animate-fade-in">
+        <section v-if="phase === 'idle'" class="space-y-10 animate-fade-in">
           
           <div class="space-y-3">
             <label class="text-sm font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">1. Disque Source</label>
@@ -117,14 +117,18 @@
         <section v-else class="max-w-2xl mx-auto mt-10 space-y-8 text-center animate-fade-in">
           <div>
             <h2 class="text-3xl font-black text-gray-900 dark:text-white mb-2">
-              {{ scanProgress === 100 ? 'Mission Accomplie !' : 'Analyse en cours...' }}
+              {{ phaseTitle }}
             </h2>
             <p class="text-gray-500 dark:text-gray-400 font-medium">
               {{ currentStatus }}
             </p>
           </div>
+
+          <div v-if="phase === 'error'" class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 rounded-xl p-4 text-sm text-left whitespace-pre-line">
+            {{ scanError }}
+          </div>
           
-          <div class="relative w-full h-12 bg-gray-200 dark:bg-gray-800 rounded-full overflow-hidden shadow-inner">
+          <div v-if="phase !== 'error'" class="relative w-full h-12 bg-gray-200 dark:bg-gray-800 rounded-full overflow-hidden shadow-inner">
             <div class="h-full bg-blue-500 transition-all duration-500 ease-out" :style="{ width: scanProgress + '%' }"></div>
             <div class="absolute inset-0 flex items-center justify-center text-xl font-black text-gray-900 dark:text-white mix-blend-overlay">
               {{ scanProgress }}%
@@ -140,7 +144,7 @@
           </div>
 
           <div class="pt-6 space-y-4">
-            <button v-if="scanProgress < 100" @click="stopRecovery" class="w-full bg-red-100 hover:bg-red-500 text-red-600 hover:text-white font-bold py-4 rounded-xl transition-all border border-red-200 hover:border-red-500">
+            <button v-if="phase === 'running'" @click="stopRecovery" class="w-full bg-red-100 hover:bg-red-500 text-red-600 hover:text-white font-bold py-4 rounded-xl transition-all border border-red-200 hover:border-red-500">
               Arrêter l'analyse
             </button>
             
@@ -161,7 +165,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, watch } from "vue";
+import { ref, onMounted, watch, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 // NOUVEAU : Import de l'API de dialogue native
@@ -225,10 +229,21 @@ const scanMode = ref("default");
 const isExtFs = ref(false); 
 const selectedExtensions = ref(['jpg', 'png', 'mov', 'pdf', 'doc', 'zip', 'txt', 'mp3']);
 
-const isScanning = ref(false);
+// 'idle' | 'running' | 'done' | 'stopped' | 'error'
+const phase = ref<'idle' | 'running' | 'done' | 'stopped' | 'error'>('idle');
+const scanError = ref("");
 const scanProgress = ref(0);
 const filesRecovered = ref(0);
 const currentStatus = ref("Prêt à scanner");
+
+const phaseTitle = computed(() => {
+  switch (phase.value) {
+    case 'done': return 'Mission Accomplie !';
+    case 'stopped': return 'Analyse interrompue';
+    case 'error': return 'Oups, un problème...';
+    default: return 'Analyse en cours...';
+  }
+});
 
 async function refreshDisks() {
   try {
@@ -255,10 +270,11 @@ async function startRecovery() {
     return;
   }
 
-  isScanning.value = true;
   scanProgress.value = 0;
   filesRecovered.value = 0;
+  scanError.value = "";
   currentStatus.value = "Initialisation du moteur...";
+  phase.value = 'running';
 
   try {
     await invoke("run_photorec", { 
@@ -268,8 +284,9 @@ async function startRecovery() {
       extensions: finalExts
     });
   } catch (error) {
-    currentStatus.value = "Erreur : " + error;
-    isScanning.value = false;
+    phase.value = 'error';
+    scanError.value = String(error);
+    currentStatus.value = "L'analyse n'a pas pu démarrer.";
   }
 }
 
@@ -287,9 +304,10 @@ async function openFolderDir() {
 }
 
 function resetApp() {
-  isScanning.value = false;
+  phase.value = 'idle';
   scanProgress.value = 0;
   filesRecovered.value = 0;
+  scanError.value = "";
   currentStatus.value = "Prêt à scanner";
 }
 
@@ -303,8 +321,20 @@ onMounted(async () => {
   });
 
   await listen('photorec-done', () => {
+    phase.value = 'done';
     scanProgress.value = 100;
     currentStatus.value = "Scan terminé. Données sécurisées.";
+  });
+
+  await listen('photorec-stopped', () => {
+    phase.value = 'stopped';
+    currentStatus.value = "Analyse arrêtée. Les fichiers déjà récupérés sont conservés.";
+  });
+
+  await listen<{ message: string }>('photorec-failed', (event) => {
+    phase.value = 'error';
+    scanError.value = event.payload.message;
+    currentStatus.value = "L'analyse s'est arrêtée sur une erreur.";
   });
 });
 </script>
